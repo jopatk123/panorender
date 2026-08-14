@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from .models import RenderConfig, TaskResult, TaskStatus
-from .renderer import RenderError, build_command_file, check_ffmpeg, render
+from .renderer import RenderError, check_ffmpeg, render
 from .reporter import Reporter
 from .validator import ValidationError, scan_panoramas, validate_image
 
@@ -51,25 +50,22 @@ class BatchProcessor:
         if total == 0:
             return
 
-        # 命令文件只生成一次(同一 config 下完全相同)
-        with tempfile.TemporaryDirectory() as tmp:
-            cmd_file = build_command_file(self.config, Path(tmp))
-            completed = 0
-            with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
-                futures: list[Future[TaskResult]] = []
-                for path in files:
-                    if self._cancelled:
-                        break
-                    futures.append(pool.submit(self._process_one, path, cmd_file))
+        completed = 0
+        with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
+            futures: list[Future[TaskResult]] = []
+            for path in files:
+                if self._cancelled:
+                    break
+                futures.append(pool.submit(self._process_one, path))
 
-                for fut in futures:
-                    result = fut.result()
-                    self.reporter.log(result)
-                    completed += 1
-                    if self.progress_callback:
-                        self.progress_callback(completed, total, result.source.name)
+            for fut in futures:
+                result = fut.result()
+                self.reporter.log(result)
+                completed += 1
+                if self.progress_callback:
+                    self.progress_callback(completed, total, result.source.name)
 
-    def _process_one(self, image: Path, cmd_file: Path) -> TaskResult:
+    def _process_one(self, image: Path) -> TaskResult:
         """处理单张图片:校验 → 断点续跑 → 渲染(带重试)。"""
         start = time.monotonic()
         output = self.output_dir / f"{image.stem}.mp4"
@@ -105,7 +101,7 @@ class BatchProcessor:
                     error="已取消",
                 )
             try:
-                render(image, output, self.config, cmd_file)
+                render(image, output, self.config)
                 return TaskResult(
                     source=image,
                     status=TaskStatus.SUCCESS,

@@ -1,12 +1,25 @@
-"""FFmpeg 渲染核心:v360 投影转换 + sendcmd 逐帧 yaw。"""
+"""FFmpeg 渲染核心:逐帧 v360 投影转换 + 视频拼接。
+
+采用逐帧渲染方案:对每一帧用独立的 ffmpeg 命令渲染(v360 指定 yaw),
+然后用 ffmpeg 将所有帧拼接为视频。此方案确保每帧 yaw 值精确设置,
+避免 sendcmd + v360 process_command 在 FFmpeg 8.x 中的已知问题
+(第 3 帧及以后 yaw 不生效)。
+"""
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import tempfile
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .models import RenderConfig
+
+# 单任务内帧级并行度上限
+_MAX_FRAME_WORKERS = 8
 
 
 class RenderError(Exception):
@@ -28,42 +41,39 @@ def yaw_for_frame(frame_index: int, total_frames: int) -> float:
     return phys if phys <= 180.0 else phys - 360.0
 
 
-def build_command_file(config: RenderConfig, dest_dir: Path) -> Path:
-    """生成 sendcmd 命令文件。
-
-    每行格式:`<高精度时间> all yaw <高精度值>;`
-    时间与 yaw 值均用 repr 输出,保证与帧 PTS(双精度)精确匹配,
-    避免因精度不足导致个别帧 yaw 未更新。
-    """
-    lines: list[str] = []
-    for i in range(config.total_frames):
-        timestamp = i / config.fps
-        yaw = yaw_for_frame(i, config.total_frames)
-        lines.append(f"{timestamp!r} all yaw {yaw!r};")
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    cmd_path = dest_dir / "v360_cmd.txt"
-    cmd_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return cmd_path
-
-
-def build_ffmpeg_args(image: Path, output: Path, cmd_file: Path, config: RenderConfig) -> list[str]:
-    """构造 ffmpeg 命令参数。"""
-    vf = (
-        f"sendcmd=filename={cmd_file},"
-        f"v360=input=e:output=flat:w={config.width}:h={config.height}"
-        f":h_fov={config.fov}"
-    )
+def build_frame_args(
+    image: Path, output: Path, config: RenderConfig, yaw: float
+) -> list[str]:
+    """构造单帧渲染的 ffmpeg 命令参数。"""
     return [
         "ffmpeg",
         "-y",
-        "-loop",
-        "1",
-        "-framerate",
-        str(config.fps),
+        "-v",
+        "error",
         "-i",
         str(image),
         "-vf",
-        vf,
+        f"v360=input=e:output=flat:w={config.width}:h={config.height}"
+        f":h_fov={config.fov}:yaw={yaw!r}",
+        "-frames:v",
+        "1",
+        str(output),
+    ]
+
+
+def build_concat_args(
+    frames_pattern: str, output: Path, config: RenderConfig
+) -> list[str]:
+    """构造帧序列拼接为视频的 ffmpeg 命令参数。"""
+    return [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-framerate",
+        str(config.fps),
+        "-i",
+        frames_pattern,
         "-frames:v",
         str(config.total_frames),
         "-c:v",
@@ -81,23 +91,21 @@ def build_ffmpeg_args(image: Path, output: Path, cmd_file: Path, config: RenderC
 
 
 def check_ffmpeg() -> None:
-    """检查 ffmpeg 可用性及 v360/sendcmd 滤镜,缺失抛 RenderError。"""
+    """检查 ffmpeg 可用性及 v360 滤镜,缺失抛 RenderError。"""
     if shutil.which("ffmpeg") is None:
         raise RenderError("未找到 ffmpeg,请先安装并加入 PATH")
-    for name in ("v360", "sendcmd"):
-        result = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-h", f"filter={name}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            raise RenderError(f"ffmpeg 缺少滤镜: {name}")
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-h", "filter=v360"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RenderError("ffmpeg 缺少滤镜: v360")
 
 
-def render(image: Path, output: Path, config: RenderConfig, cmd_file: Path) -> None:
-    """执行单张图片的渲染,失败抛出 RenderError。"""
-    args = build_ffmpeg_args(image, output, cmd_file, config)
+def _run_ffmpeg(args: list[str]) -> None:
+    """执行 ffmpeg 命令,失败抛出 RenderError。"""
     try:
         result = subprocess.run(args, capture_output=True, text=True, check=False)
     except OSError as exc:
@@ -105,3 +113,48 @@ def render(image: Path, output: Path, config: RenderConfig, cmd_file: Path) -> N
     if result.returncode != 0:
         tail = "\n".join(result.stderr.splitlines()[-15:])
         raise RenderError(f"ffmpeg 退出码 {result.returncode}\n{tail}")
+
+
+ProgressFrameCallback = Callable[[int, int], None]
+
+
+def render(
+    image: Path,
+    output: Path,
+    config: RenderConfig,
+    progress_callback: ProgressFrameCallback | None = None,
+) -> None:
+    """逐帧渲染并拼接为视频。
+
+    对每一帧用独立的 ffmpeg 命令渲染(v360 指定 yaw),输出为 PNG 临时文件,
+    然后用 ffmpeg 拼接为 H.264 视频。帧级并行加速渲染。
+
+    Args:
+        image: 输入全景图路径
+        output: 输出视频路径
+        config: 渲染配置
+        progress_callback: 可选的帧进度回调 (completed_frames, total_frames)
+    """
+    total = config.total_frames
+    workers = min(os.cpu_count() or 4, _MAX_FRAME_WORKERS, total)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        frames_dir = Path(tmp) / "frames"
+        frames_dir.mkdir()
+
+        def render_one(frame_index: int) -> None:
+            yaw = yaw_for_frame(frame_index, total)
+            frame_path = frames_dir / f"frame_{frame_index:06d}.png"
+            _run_ffmpeg(build_frame_args(image, frame_path, config, yaw))
+
+        # 并行渲染所有帧
+        completed = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(render_one, range(total)):
+                completed += 1
+                if progress_callback:
+                    progress_callback(completed, total)
+
+        # 拼接成视频
+        pattern = str(frames_dir / "frame_%06d.png")
+        _run_ffmpeg(build_concat_args(pattern, output, config))

@@ -23,7 +23,7 @@ def test_process_flow(input_dir: Path, tmp_path: Path, monkeypatch) -> None:
     reporter = Reporter(output_dir)
     processor = BatchProcessor(input_dir, output_dir, config, reporter)
 
-    def fake_render(image, output, cfg, cmd_file):  # noqa: ANN001
+    def fake_render(image, output, cfg):  # noqa: ANN001
         output.write_bytes(b"fake mp4")
 
     monkeypatch.setattr("panorender.batch.render", fake_render)
@@ -69,7 +69,7 @@ def test_retry_until_success(input_dir: Path, tmp_path: Path, monkeypatch) -> No
 
     attempts = {"n": 0}
 
-    def flaky_render(image, output, cfg, cmd_file):  # noqa: ANN001
+    def flaky_render(image, output, cfg):  # noqa: ANN001
         attempts["n"] += 1
         if attempts["n"] < 3:
             raise RenderError("transient")
@@ -92,7 +92,7 @@ def test_report_generated(input_dir: Path, tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr(
         "panorender.batch.render",
-        lambda image, output, cfg, cmd: output.write_bytes(b"x"),
+        lambda image, output, cfg: output.write_bytes(b"x"),
     )
     _patch_ffmpeg(monkeypatch)
 

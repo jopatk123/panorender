@@ -46,6 +46,8 @@ samples/*.avi
 samples/*.mkv
 outputs/
 output/
+test_input/
+test_output/
 
 # 运行时产物
 *.log
